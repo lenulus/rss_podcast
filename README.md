@@ -395,7 +395,7 @@ Each `[sources.<slug>]` block has a `type` that decides how articles are discove
 
 | `type` | Discovers articles from | Main keys |
 |--------|-------------------------|-----------|
-| `rss` | An RSS/Atom feed. Only the links are used — each article page is fetched for the full body. | `url` |
+| `rss` | An RSS/Atom feed. Only the links are used — each article page is fetched for the full body. `path_filter` / `path_exclude` keep one article family out of a combined feed (vercel.com/atom carries 91 changelog items to 9 blog posts), with the same substring semantics as `sitemap`. A feed that answers feedparser's own User-Agent with an empty body is refetched with the pipeline's. | `url`, `path_filter`, `path_exclude` |
 | `rss-inline` | An RSS feed that carries the whole article in the feed itself. No per-article request is made, which suits paywalled feeds whose pages only return a teaser. | `url` |
 | `sitemap` | A `sitemap.xml` (or sitemap index), filtered down to the article URLs. | `sitemap_url`, `path_filter`, `path_regex`, `path_exclude`, `sub_sitemap_filter` |
 | `html-listing` | The cards on a server-rendered index page, matched by a regex (or a list of regexes, for indexes that mix card layouts). The card's date is treated as the publish date. | `listing_url`, `item_regex`, `path_exclude`, `date_header_regex` (month headings for undated cards) |

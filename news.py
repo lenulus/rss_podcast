@@ -275,15 +275,61 @@ def reset_failed(source: str) -> int:
 
 # ── Discovery ─────────────────────────────────────────────────────────────────
 
-def discover_rss(source_cfg: dict) -> list[tuple[str, str, str]]:
-    """Returns [(url, published_iso, title), …] from an RSS/Atom feed."""
-    url = source_cfg["url"]
+def _parse_feed(url: str):
+    """feedparser.parse, retried through requests with our own User-Agent.
+
+    feedparser sends its own UA, which some publishers refuse: CrowdStrike
+    answers it with a 200 and an empty body, so the parse yields zero entries
+    and no error. A refetch with DEFAULT_USER_AGENT returns the real feed.
+    Retrying on an empty entry list rather than on a declared option means a
+    feed that starts refusing feedparser later heals itself, the way the
+    sitemap sources could not (see the cursor and vercel notes in news.toml).
+    """
     feed = feedparser.parse(url)
+    if feed.entries:
+        return feed
+    try:
+        r = requests.get(url, headers={"User-Agent": DEFAULT_USER_AGENT},
+                         timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+    except Exception:
+        return feed  # keep the original result; caller reports bozo
+    retried = feedparser.parse(r.text)
+    return retried if retried.entries else feed
+
+
+def _passes_path_rules(url: str, source_cfg: dict) -> bool:
+    """Apply `path_filter` / `path_exclude` to a feed entry's link.
+
+    Same substring semantics as the sitemap discovery path, so a source can
+    move between the two types without its filters changing meaning.
+    `path_exclude` takes a string or a list.
+    """
+    path_filter = source_cfg.get("path_filter", "")
+    if path_filter and path_filter not in url:
+        return False
+    path_exclude = source_cfg.get("path_exclude", "")
+    if path_exclude:
+        excludes = [path_exclude] if isinstance(path_exclude, str) else path_exclude
+        if any(ex in url for ex in excludes):
+            return False
+    return True
+
+
+def discover_rss(source_cfg: dict) -> list[tuple[str, str, str]]:
+    """Returns [(url, published_iso, title), …] from an RSS/Atom feed.
+
+    Honours `path_filter` / `path_exclude` for feeds that mix article families
+    under one URL — vercel.com/atom carries 91 changelog items to 9 blog posts.
+    """
+    url = source_cfg["url"]
+    feed = _parse_feed(url)
     if feed.bozo and not feed.entries:
         raise RuntimeError(f"RSS parse failed: {feed.bozo_exception}")
     cutoff = parse_since(source_cfg.get("since"))
     out: list[tuple[str, str, str]] = []
     skipped = 0
+    filtered = 0
     for e in feed.entries:
         link = e.get("link", "").strip()
         if not link:
@@ -292,6 +338,9 @@ def discover_rss(source_cfg: dict) -> list[tuple[str, str, str]]:
         # an anchor like "#atom-everything" identifying the feed source —
         # noise for dedup and for the rendered article URL.
         link = link.split("#", 1)[0]
+        if not _passes_path_rules(link, source_cfg):
+            filtered += 1
+            continue
         published_iso = ""
         for key in ("published_parsed", "updated_parsed"):
             t = e.get(key)
@@ -306,6 +355,8 @@ def discover_rss(source_cfg: dict) -> list[tuple[str, str, str]]:
         out.append((link, published_iso, e.get("title", "").strip()))
     if skipped:
         print(f"    ↷ {skipped} entries skipped (older than since={source_cfg.get('since')!r})")
+    if filtered:
+        print(f"    ↷ {filtered} entries skipped (outside path_filter/path_exclude)")
     return out
 
 
@@ -338,7 +389,7 @@ def discover_rss_inline(source_cfg: dict) -> list[tuple]:
     reaches ./news/ or the backup mirror.
     """
     url = source_cfg["url"]
-    feed = feedparser.parse(url)
+    feed = _parse_feed(url)
     if feed.bozo and not feed.entries:
         raise RuntimeError(f"RSS parse failed: {feed.bozo_exception}")
     cutoff = parse_since(source_cfg.get("since"))
