@@ -26,11 +26,19 @@ rss = "https://api.substack.com/feed/podcast/XXXXXX/private-key.rss"
 # substack.sid cookie for paywalled transcripts.
 # sid = "..."
 
-# Audio download path. Defaults to python-requests. Set to "curl" for feeds
-# whose CDN 403s the requests User-Agent — notably Acast (sphinx/stitcher
-# hosts). curl's own default UA passes, so no browser spoofing is involved;
-# this just shells out to the system curl binary for the mp3 fetch. Leave
-# unset for the usual case (Substack, Megaphone, Simplecast, etc.).
+# Audio download path. Defaults to python-requests. Leave unset for the usual
+# case (Substack, Megaphone, Simplecast, etc.). Two opt-in values shell out to
+# the system curl binary for the mp3 fetch:
+#
+#   "curl"         — curl's own default UA (curl/x.y.z). For CDNs that 403 the
+#                    requests UA but accept curl's, notably Acast
+#                    (sphinx/stitcher hosts). No browser spoofing involved.
+#   "curl-browser" — a desktop-browser UA. For CDNs that 403 curl's default UA
+#                    too, notably beehiiv's podcast CDN, which has blocked both
+#                    since 2026-10-23.
+#
+# If a feed starts failing with "403 Client Error: Forbidden", escalate in that
+# order: unset → "curl" → "curl-browser".
 # fetcher = "curl"
 
 # Cap the number of mp3s kept locally in ./downloads/<tag>/.

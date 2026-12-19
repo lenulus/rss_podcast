@@ -282,22 +282,30 @@ def get_audio_url(entry) -> str | None:
     return None
 
 
-def _download_file_curl(url: str, path: Path) -> bool:
+BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+)
+
+
+def _download_file_curl(url: str, path: Path, user_agent: str | None = None) -> bool:
     """Stream-download via the system curl binary. Returns True on success.
 
     Opt-in fallback (per-feed `fetcher = "curl"`) for CDNs that 403 the
     default python-requests User-Agent — notably Acast's sphinx/stitcher
-    hosts. curl's own default UA (curl/x.y.z) passes fine, so no browser
-    spoofing is needed. curl follows redirects (-L), fails on HTTP >=400
-    (-f), and streams straight to `path` (-o) so large mp3s never buffer in
-    memory. If a future CDN 403s curl's default UA too, escalate by adding a
-    browser UA, e.g. `-A "Mozilla/5.0 ... Chrome/... Safari/537.36"`.
+    hosts, where curl's own default UA (curl/x.y.z) passes fine. curl follows
+    redirects (-L), fails on HTTP >=400 (-f), and streams straight to `path`
+    (-o) so large mp3s never buffer in memory.
+
+    Some CDNs 403 curl's default UA too — beehiiv (Latent Space) blocks both
+    python-requests and curl/x.y.z but serves a browser UA. For those, set
+    `fetcher = "curl-browser"`, which passes BROWSER_UA via -A.
     """
     import subprocess
-    cmd = [
-        "curl", "-fL", "--compressed", "-m", "1800",
-        "-o", str(path), url,
-    ]
+    cmd = ["curl", "-fL", "--compressed", "-m", "1800"]
+    if user_agent:
+        cmd += ["-A", user_agent]
+    cmd += ["-o", str(path), url]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1810)
     if proc.returncode != 0:
         err = (proc.stderr or "").strip().splitlines()
@@ -306,16 +314,20 @@ def _download_file_curl(url: str, path: Path) -> bool:
     return True
 
 
-def download_file(url: str, path: Path, use_curl: bool = False) -> bool:
+def download_file(url: str, path: Path, fetcher: str | None = None) -> bool:
     """Stream-download a file to disk. Returns True on success.
 
-    Defaults to python-requests. Set use_curl=True (per-feed `fetcher = "curl"`)
-    to route through the system curl binary instead, for CDNs that block the
-    requests User-Agent — see _download_file_curl.
+    Defaults to python-requests. Per-feed `fetcher` routes through the system
+    curl binary instead, for CDNs that block the requests User-Agent:
+      "curl"         — curl's own default UA (Acast)
+      "curl-browser" — a browser UA (beehiiv)
+    See _download_file_curl.
     """
     try:
-        if use_curl:
+        if fetcher == "curl":
             _download_file_curl(url, path)
+        elif fetcher == "curl-browser":
+            _download_file_curl(url, path, user_agent=BROWSER_UA)
         else:
             with requests.get(url, stream=True, timeout=30) as r:
                 r.raise_for_status()
@@ -1563,7 +1575,10 @@ def run_download(feed, args):
     limit = effective_limit(args)
     entries = filter_entries_by_since(feed.entries, args._feed_cfg)
     entries = sort_entries_by_order(entries, args._feed_cfg)
-    use_curl = (args._feed_cfg or {}).get("fetcher") == "curl"
+    fetcher = (args._feed_cfg or {}).get("fetcher")
+    if fetcher and fetcher not in ("curl", "curl-browser"):
+        print(f"  ⚠ Unknown fetcher {fetcher!r}; using python-requests")
+        fetcher = None
     fetched = 0
 
     for entry in entries:
@@ -1587,7 +1602,7 @@ def run_download(feed, args):
         print(f"  → {stem}")
 
         out_path = out_dir / f"{stem}.mp3"
-        if download_file(audio_url, out_path, use_curl=use_curl):
+        if download_file(audio_url, out_path, fetcher=fetcher):
             try:
                 write_metadata_sidecar(out_path, extract_episode_metadata(entry, feed))
             except Exception as e:
