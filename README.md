@@ -419,6 +419,10 @@ These can be set per source; `backup_path`, `since`, `fetch_delay_seconds`, and 
 | `date_from_slug` | Regex that derives the date from a date-coded URL slug (with `slug_year_fallback` when the slug has no year). |
 | `ignore_dates` | List of extracted dates known to be bogus for this source; on a hit the article falls back to the sitemap date, then the fetch date. |
 | `strip_after` | Marker line; everything from it onward is cut from the body. For sites that append fixed boilerplate. |
+| `body_api_template` | API URL with a `{slug}` placeholder, for sites whose article pages are an empty SPA shell but whose own front end fetches the content as JSON. Setting it routes the body fetch through that endpoint instead of the page. Pairs with any discovery route. |
+| `body_slug_regex` | Capture group 1 pulls the slug out of the article URL, for `body_api_template`. It also names the file and keys dedup — needed when the path is real but shared and the identity sits in the query (`qwen.ai/blog?id=<slug>`), where both dedup keys would otherwise collapse to the shared path. |
+| `body_json_path` | Dotted path to the body in the API response (default `data.content`). The value is HTML, extracted exactly as a fetched page would be. |
+| `body_json_date` / `body_json_title` / `body_json_author` | Dotted paths to metadata the API states outright, which beats inferring it from markup. Each falls back to the extractor's reading. |
 
 ### Output
 

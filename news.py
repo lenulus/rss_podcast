@@ -36,6 +36,11 @@ import trafilatura
 
 DEFAULT_FETCH_DELAY = 1.5
 DEFAULT_USER_AGENT = "Mozilla/5.0 (Macintosh; ss-news/1.0) Gecko/Firefox"
+# Retries for a body fetched from a JSON API (see fetch_json_api_article):
+# qwen.ai's CDN times out TLS handshakes intermittently, and a cross-run
+# retry would cost a whole run per attempt.
+JSON_API_RETRIES = 3
+JSON_API_RETRY_DELAY = 4
 HTTP_TIMEOUT = 20
 # When trafilatura.extract() returns nothing, fall back to html2txt only if it
 # lifts at least this many chars — enough to clear nav/footer chrome and prove a
@@ -170,7 +175,7 @@ def record_processed(source: str, url: str) -> None:
         f.write(url + "\n")
 
 
-def _url_keys(url: str) -> tuple[str, str]:
+def _url_keys(url: str, slug_regex: str = "") -> tuple[str, str]:
     """Two dedup keys for a URL: (full_key, slug_key).
 
     full_key  — scheme-insensitive 'host/path' with any trailing slash stripped,
@@ -186,6 +191,14 @@ def _url_keys(url: str) -> tuple[str, str]:
     these blogs' descriptive slugs). The cost of a false match is skipping one
     genuinely-new post that reuses an old slug; the cost of no fallback is a
     full re-fetch on any prefix change. We take the former.
+
+    `slug_regex` (a source's body_slug_regex) is required where the path is
+    real but shared and the identity sits in the query: every Qwen article is
+    qwen.ai/blog?id=<slug>, so both keys would otherwise collapse to
+    'qwen.ai/blog' and the first article ingested would mark the other 29 as
+    seen forever. The query-string branch below does not catch this — it fires
+    only on an empty path, which Stratechery's '?p=<id>' guids have and Qwen
+    does not. With the regex, both keys carry the captured slug.
     """
     from urllib.parse import urlsplit
     s = urlsplit(url.strip())
@@ -200,16 +213,23 @@ def _url_keys(url: str) -> tuple[str, str]:
     # first gets ingested and the other seven look permanently "seen". Sources
     # with a real path — every other one here — still drop the query, so
     # tracking params can't fork the key.
+    captured = ""
+    if slug_regex:
+        m = re.search(slug_regex, url)
+        if m:
+            captured = m.group(1).strip().lower()
+    if captured:
+        return f"{host}{path}?{captured}", f"{host}|{captured}"
     full = f"{host}{path}" if path else f"{host}?{s.query}"
     return full, f"{host}|{slug_from_url(url)}"
 
 
-def load_seen(source: str) -> tuple[set[str], set[str]]:
+def load_seen(source: str, slug_regex: str = "") -> tuple[set[str], set[str]]:
     """(full_keys, slug_keys) for every URL recorded in .processed."""
     full: set[str] = set()
     slug: set[str] = set()
     for u in load_processed(source):
-        f, s = _url_keys(u)
+        f, s = _url_keys(u, slug_regex)
         full.add(f)
         slug.add(s)
     return full, slug
@@ -816,6 +836,134 @@ def _parse_simple_frontmatter(text: str) -> tuple[dict, str]:
     return meta, body
 
 
+def _dig(obj, dotted: str):
+    """obj["a"]["b"] for dotted == "a.b", or None if any hop is missing."""
+    cur = obj
+    for key in dotted.split("."):
+        if not isinstance(cur, dict) or key not in cur:
+            return None
+        cur = cur[key]
+    return cur
+
+
+def api_slug_override(url: str, source_cfg: dict) -> str:
+    """Filename slug for a source whose permalink carries the slug in a query.
+
+    Same capture as fetch_json_api_article uses to build the API URL, so the
+    file is named after the article rather than after the shared path segment
+    the permalink points at. Empty when the source sets no body_slug_regex,
+    which leaves slug_from_url in charge.
+    """
+    slug_regex = source_cfg.get("body_slug_regex", "")
+    if not slug_regex:
+        return ""
+    m = re.search(slug_regex, url)
+    if not m:
+        return ""
+    return re.sub(r"[^a-z0-9-]+", "-", m.group(1).lower()).strip("-")
+
+
+def fetch_json_api_article(url: str, source_cfg: dict) -> Optional[tuple[str, dict]]:
+    """Fetch an article body from the JSON API a client-rendered site calls.
+
+    For publishers whose article pages are an empty SPA shell — trafilatura
+    gets nothing, and html2txt is below the fallback floor, so the page simply
+    fails — but whose own front end fetches the content from a documented-
+    enough JSON endpoint. Qwen is the case this was built for: qwen.ai/blog
+    renders ~88KB of shell, while
+    /api/v2/article/?language=en-US&path=<slug>&type=qwen_ai returns the whole
+    article. Selected by the presence of `body_api_template`, not by a source
+    type, so it can pair with whichever discovery route a site offers (RSS for
+    Qwen; a sitemap elsewhere).
+
+    Config keys:
+      body_api_template  — API URL with a `{slug}` placeholder (required)
+      body_slug_regex    — capture group 1 pulls the slug out of the article
+                           URL; defaults to the last path segment
+      body_json_path     — dotted path to the body (default "data.content").
+                           The value is HTML, extracted exactly as a fetched
+                           page would be, so formatting and links survive
+      body_json_date / _title / _author — dotted paths to metadata the API
+                           states outright, which beats inferring it from
+                           markup. Each falls back to trafilatura's reading.
+
+    The in-call retry is deliberate and specific to this path: qwen.ai answers
+    from a CDN that intermittently times out the TLS handshake, several times
+    an hour from one machine, on endpoints that worked seconds earlier. The
+    .attempts.json ladder would catch those eventually, but it costs a whole
+    run per retry, and a 30-article backfill would take days to converge.
+    """
+    template = source_cfg["body_api_template"]
+    slug_regex = source_cfg.get("body_slug_regex", "")
+    if slug_regex:
+        m = re.search(slug_regex, url)
+        if not m:
+            print(f"    ✗ body_slug_regex did not match {url}")
+            return None
+        slug = m.group(1)
+    else:
+        slug = url.rstrip("/").rsplit("/", 1)[-1]
+    api_url = template.replace("{slug}", slug)
+
+    headers = {"User-Agent": DEFAULT_USER_AGENT}
+    payload = None
+    for attempt in range(JSON_API_RETRIES):
+        try:
+            r = requests.get(api_url, headers=headers, timeout=HTTP_TIMEOUT,
+                             allow_redirects=True)
+            if not r.ok:
+                print(f"    ✗ HTTP {r.status_code} from {api_url}")
+                return None
+            payload = r.json()
+            break
+        except Exception as e:
+            if attempt == JSON_API_RETRIES - 1:
+                print(f"    ✗ API fetch failed after {JSON_API_RETRIES} tries: {e}")
+                return None
+            time.sleep(JSON_API_RETRY_DELAY)
+    if payload is None:
+        return None
+
+    html = _dig(payload, source_cfg.get("body_json_path", "data.content"))
+    if not isinstance(html, str) or not html.strip():
+        print(f"    ✗ API returned no body at "
+              f"{source_cfg.get('body_json_path', 'data.content')!r}")
+        return None
+    try:
+        body = trafilatura.extract(
+            html,
+            output_format="markdown",
+            include_links=True,
+            include_formatting=True,
+            favor_recall=True,
+        )
+    except Exception as e:
+        print(f"    ✗ extract failed: {e}")
+        return None
+    if not body or not body.strip():
+        print(f"    ✗ extract returned empty body")
+        return None
+    body = _strip_after(body, source_cfg.get("strip_after", ""))
+
+    meta = trafilatura.extract_metadata(html)
+    meta_dict = {
+        "title": (meta.title if meta and meta.title else "").strip(),
+        "author": (meta.author if meta and meta.author else "").strip(),
+        "date": (meta.date if meta and meta.date else "").strip(),
+        "sitename": (meta.sitename if meta and meta.sitename else "").strip(),
+    }
+    # What the API states outright beats what trafilatura infers from markup.
+    for field, key in (("title", "body_json_title"),
+                       ("author", "body_json_author"),
+                       ("date", "body_json_date")):
+        path = source_cfg.get(key, "")
+        if path:
+            val = _dig(payload, path)
+            if isinstance(val, str) and val.strip():
+                meta_dict[field] = val.strip()
+    return body, meta_dict
+
+
 def fetch_markdown_passthrough(url: str) -> Optional[tuple[str, dict]]:
     """Fetch a raw markdown URL and split frontmatter without HTML extraction.
 
@@ -1313,7 +1461,7 @@ def escape_yaml(s: str) -> str:
 
 def render_article(source: str, url: str, body: str, meta: dict,
                    discovery_date: str, *, backfilled: bool = False,
-                   slug_hint: str = "") -> tuple[Path, str, str]:
+                   slug_hint: str = "", slug_override: str = "") -> tuple[Path, str, str]:
     """Return (out_path, content, published_iso). Caller writes the file.
 
     backfilled=True marks the article as a manual one-off ingest (adds a
@@ -1323,10 +1471,17 @@ def render_article(source: str, url: str, body: str, meta: dict,
     slug — query-string permalinks like 'stratechery.com/?p=19673' otherwise
     fall through to slug_from_url's sha1 fallback and produce filenames like
     '2026-08-11 - 3f2a9c1b0d.md'. Dedup still keys off the URL either way.
+
+    slug_override replaces the URL-derived slug outright, for permalinks whose
+    path segment is real but wrong: qwen.ai/blog?id=qwen-svg has the path slug
+    'blog', so every article would be written as '<date> - blog.md' and two
+    posts sharing a date would overwrite each other. Unlike slug_hint this is
+    not a fallback — slug_from_url finds a usable segment here, it is just the
+    wrong one. Safe for dedup, which keys off the URL and never the filename.
     """
     fetched_iso = datetime.now(timezone.utc).isoformat()
     date_prefix, published_iso = normalize_date(meta.get("date", ""), discovery_date)
-    slug = slug_from_url(url, fallback=slug_hint)
+    slug = slug_override or slug_from_url(url, fallback=slug_hint)
     filename = f"{date_prefix} - {slug}.md"
     out_path = Path(f"./news/{source}/{filename}")
 
@@ -1563,11 +1718,13 @@ def process_source(source: str, source_cfg: dict, defaults: dict,
         print(f"  ✗ discovery failed: {e}")
         return
     print(f"  discovered: {len(discovered)} URL(s)")
-    seen_full, seen_slug = load_seen(source)
+    # body_slug_regex, where set, also keys dedup: see _url_keys.
+    dedup_slug_regex = source_cfg.get("body_slug_regex", "")
+    seen_full, seen_slug = load_seen(source, dedup_slug_regex)
     failed = load_failed(source)
 
     def _is_seen(url: str) -> bool:
-        f, s = _url_keys(url)
+        f, s = _url_keys(url, dedup_slug_regex)
         return f in seen_full or s in seen_slug
 
     pending = [t for t in discovered if not _is_seen(t[0]) and t[0] not in failed]
@@ -1621,7 +1778,8 @@ def process_source(source: str, source_cfg: dict, defaults: dict,
             attempts.pop(url, None)
             body, meta = extracted
             out_path, content, published = render_article(
-                source, url, body, meta, discovery_date, slug_hint=title_hint)
+                source, url, body, meta, discovery_date, slug_hint=title_hint,
+                slug_override=api_slug_override(url, source_cfg))
             body_len = len(body)
         elif payload is not None:
             # HF paper path: payload carries the full normalized JSON already;
@@ -1636,6 +1794,8 @@ def process_source(source: str, source_cfg: dict, defaults: dict,
         else:
             if source_cfg.get("type") == "static-markdown-spa":
                 extracted = fetch_markdown_passthrough(url)
+            elif source_cfg.get("body_api_template"):
+                extracted = fetch_json_api_article(url, source_cfg)
             else:
                 extracted = fetch_and_extract(url, sid=source_cfg.get("sid"),
                                                fetcher=source_cfg.get("fetcher", ""),
@@ -1683,7 +1843,9 @@ def process_source(source: str, source_cfg: dict, defaults: dict,
                         meta["date"] = f"{discovery_date}-01"
                 else:
                     meta["date"] = discovery_date
-            out_path, content, published = render_article(source, url, body, meta, discovery_date)
+            out_path, content, published = render_article(
+                source, url, body, meta, discovery_date,
+                slug_override=api_slug_override(url, source_cfg))
             body_len = len(body)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(content, encoding="utf-8")
@@ -1732,6 +1894,8 @@ def fetch_one(url: str, slug: str, config: dict, *,
     print(f"  [{slug}] fetching → {url}")
     if source_cfg.get("type") == "static-markdown-spa":
         extracted = fetch_markdown_passthrough(url)
+    elif source_cfg.get("body_api_template"):
+        extracted = fetch_json_api_article(url, source_cfg)
     else:
         extracted = fetch_and_extract(url, sid=source_cfg.get("sid"),
                                       fetcher=source_cfg.get("fetcher", ""),
@@ -1749,8 +1913,9 @@ def fetch_one(url: str, slug: str, config: dict, *,
         meta["date"] = date
     discovery_date = date or datetime.now(timezone.utc).date().isoformat()
 
-    out_path, content, published = render_article(slug, url, body, meta,
-                                                  discovery_date, backfilled=backfilled)
+    out_path, content, published = render_article(
+        slug, url, body, meta, discovery_date, backfilled=backfilled,
+        slug_override=api_slug_override(url, source_cfg))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(content, encoding="utf-8")
     record_processed(slug, url)
